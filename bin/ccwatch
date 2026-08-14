@@ -1,0 +1,39 @@
+#!/bin/sh
+# Refreshes `ccstatus` in place. macOS does not ship `watch`, and installing one
+# just for this is unnecessary.
+#
+# Resolves ccstatus relative to THIS script's own location, not by bare name
+# on PATH. Works whether this is run straight from a cloned repo's bin/
+# folder (no install at all) or via the symlinks install.sh creates in
+# ~/.local/bin — both put ccwatch and ccstatus as siblings in the same
+# directory, so this always finds the right one.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+#
+# Clears the whole screen and redraws every cycle, rather than tracking the
+# previous frame's line count and moving the cursor up by just that much. The
+# line-count approach broke the moment the row count changed between
+# refreshes — a session finishing between two ticks — because the cursor only
+# moved up by the NEW, shorter count, leaving the previous frame's extra line
+# un-cleared below it. Each further change stacked another orphaned line on
+# top of the last, which is what produced a tower of stale header lines during
+# real use. A full clear has no previous frame to get wrong.
+INTERVAL=2
+case "${1:-}" in
+  ''|*[!0-9]*) ;;
+  *) INTERVAL="$1"; shift ;;
+esac
+
+cleanup() { printf '\033[?25h\n'; exit 0; }
+trap cleanup INT TERM
+
+printf '\033[?25l'  # hide cursor while redrawing
+while true; do
+  # Cursor home, clear the visible screen, then erase scrollback too (\033[3J)
+  # — \033[2J alone leaves every past frame sitting in scrollback, so scrolling
+  # up (or pasting the buffer) shows dozens of old, complete tables stacked.
+  # Deliberate trade-off: you also lose the ability to scroll back and see
+  # what a session was doing a few minutes ago.
+  printf '\033[H\033[2J\033[3J'
+  "$SCRIPT_DIR/ccstatus" "$@"
+  sleep "$INTERVAL"
+done

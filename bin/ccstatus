@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Render live Claude Code sessions from the session-monitor spool directory.
+
+Sessions wanting your attention sort to the top. Nothing here is on a session's
+critical path, so python3 is fine and readability wins.
+
+Usage:  ccstatus            one-shot table, traffic-light symbols
+        ccstatus --plain    same table, no symbols (in case the font misaligns)
+        ccstatus --json     machine-readable
+        ccwatch             live view (this repo's replacement for `watch`,
+                             which macOS does not ship)
+"""
+
+import json
+import os
+import pathlib
+import sys
+import time
+
+SPOOL = pathlib.Path(os.environ.get("CC_MONITOR_SPOOL", "/tmp/cc-sessions"))
+
+# A session whose last event is older than this is presumed dead. Crashed
+# sessions never fire SessionEnd, so without a TTL the table fills with ghosts.
+TTL_SECONDS = 6 * 60 * 60
+
+# A `working` row idle for this long is flagged "stalled" — see STALL comment
+# on load() below for why this exists at all. 30s (not the 90s first proposed)
+# means real false positives on anything that legitimately runs a while — a
+# Bash build, an Agent call, a WebSearch — are expected and accepted, not a bug.
+STALL_SECONDS = 30
+
+# Last event seen -> (state, sort rank, colour, traffic-light symbol).
+# Lower rank sorts first. The symbol is the whole reason this table replaces
+# the menu bar idea: it is the only visual cue once there is no icon anywhere.
+# "stalled" is not a raw event — no hook fires it — it is derived at render
+# time in load() by aging a `working` row past STALL_SECONDS, then this same
+# table supplies its look. Rank 1 sits below NEEDS YOU (a confirmed event) and
+# above done/working/idle (nothing to suggest they need you) — a heuristic
+# guess should never outrank a hook that actually fired.
+STATES = {
+    "notification": ("NEEDS YOU", 0, "\033[1;31m", "\U0001f534"),  # 🔴
+    "stalled": ("working", 1, "\033[0;33m", "\U0001f7e0"),         # 🟠
+    "stop": ("done", 2, "\033[1;33m", "\U0001f7e1"),               # 🟡
+    "pretooluse": ("working", 3, "\033[0;32m", "\U0001f7e2"),      # 🟢
+    "prompt": ("working", 3, "\033[0;32m", "\U0001f7e2"),         # 🟢
+    "start": ("idle", 4, "\033[0;90m", "\U000026aa"),              # ⚪
+}
+UNKNOWN = ("?", 5, "\033[0;90m", "\U000026ab")  # ⚫, should never be seen
+RESET = "\033[0m"
+
+# Rough context window, for a percentage that is indicative rather than exact.
+# 1M, not the older 200K: a live session was seen with cache_read_input_tokens
+# alone at 487,645, which a 200K denominator turned into a false 300%+ reading.
+CONTEXT_WINDOW = 1_000_000
+
+# CTX reads amber at or above this. Independent of row colour, which answers
+# "does this need my attention" — this answers "is it running out of room",
+# a different question, so it gets its own channel rather than sharing one.
+CONTEXT_WARN_PCT = 60
+
+# TITLE is truncated to this many characters so one long title can't push the
+# rest of the table off a narrow parked window.
+TITLE_MAX = 28
+
+
+def context_pct(transcript_path):
+    """Percentage of context used, from the last usage block in the transcript.
+
+    Reads the tail only. Transcripts reach tens of megabytes and this runs on a
+    two-second loop.
+    """
+    if not transcript_path:
+        return None
+    try:
+        with open(transcript_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 262_144))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+
+    for line in reversed(lines):
+        try:
+            usage = json.loads(line).get("message", {}).get("usage")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if not usage:
+            continue
+        # The three input-side fields already sum to that call's full context.
+        # output_tokens is not additional context for THIS call — it becomes
+        # input_tokens on the NEXT one — so adding it here double-counts and
+        # was pushing readings past 100% on every real session observed.
+        total = sum(
+            usage.get(k, 0) or 0
+            for k in (
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+            )
+        )
+        if total:
+            return round(100 * total / CONTEXT_WINDOW)
+    return None
+
+
+def session_title(transcript_path):
+    """The session's current title (the same name shown in the desktop app's
+    tab), from a `custom-title` transcript entry.
+
+    Deliberately its own function reading its own tail window, rather than
+    folded into context_pct — that costs a second file open per session per
+    refresh, but context_pct already has its own passing test suite, and
+    duplicating the read was far lower-risk than changing its signature
+    (title is a later addition; context_pct was correctness-critical and
+    already debugged twice — see its own comments).
+
+    Titles were checked to repeat every 10-50 lines through a real 10MB+
+    transcript, so the 256KB tail window almost always contains one; a
+    session with no title at all in that window just shows "-".
+    """
+    if not transcript_path:
+        return None
+    try:
+        with open(transcript_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 262_144))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("type") == "custom-title":
+            return entry.get("customTitle")
+    return None
+
+
+def truncate(text, width):
+    if text is None:
+        return "-"
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def unique_labels(paths):
+    """Shortest trailing path segments that tell each path apart.
+
+    Two sessions in sibling directories both render as their basename, which is
+    useless when the basenames match. Deepen the label only where it collides, so
+    the common case stays short.
+    """
+    parts = {p: pathlib.Path(p).parts for p in paths}
+    labels = {}
+    for path, segments in parts.items():
+        if not segments:
+            labels[path] = "?"
+            continue
+        for depth in range(1, len(segments) + 1):
+            candidate = "/".join(segments[-depth:])
+            collides = any(
+                other != path and "/".join(seg[-depth:]) == candidate
+                for other, seg in parts.items()
+            )
+            if not collides:
+                break
+        labels[path] = candidate
+    return labels
+
+
+def age(seconds):
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    return f"{int(seconds // 3600)}h"
+
+
+def load():
+    if not SPOOL.is_dir():
+        return []
+    now = time.time()
+    live = []
+    for path in SPOOL.glob("*.json"):
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue  # a marker mid-write, or hand-mangled; skip it
+        elapsed = now - rec.get("ts", 0)
+        if elapsed > TTL_SECONDS:
+            continue
+        live.append((rec, elapsed))
+
+    labels = unique_labels({rec.get("cwd") or "?" for rec, _ in live})
+
+    rows = []
+    for rec, elapsed in live:
+        event = rec.get("event", "")
+        # "stalled" overrides the lookup key, not the event itself — the raw
+        # event stays whatever the hook actually sent. This is a render-time
+        # guess layered on top: no hook exists for "now blocked awaiting your
+        # approval" (see the 2026-08-13 incident this was built to catch: a
+        # session sat on a real permission prompt for 400+s showing plain
+        # green, because Notification never fired for a background tab).
+        stalled = event in ("pretooluse", "prompt") and elapsed >= STALL_SECONDS
+        state, rank, colour, symbol = STATES.get(
+            "stalled" if stalled else event, UNKNOWN
+        )
+        transcript_path = rec.get("transcript_path")
+        pct = context_pct(transcript_path)
+        rows.append(
+            {
+                "session_id": rec.get("session_id", ""),
+                "state": state,
+                "rank": rank,
+                "colour": colour,
+                "symbol": symbol,
+                "stalled": stalled,
+                "project": labels[rec.get("cwd") or "?"],
+                "title": session_title(transcript_path),
+                "tool": rec.get("tool_name") or "",
+                "age": elapsed,
+                "context_pct": pct,
+                "context_warn": pct is not None and pct >= CONTEXT_WARN_PCT,
+            }
+        )
+
+    # Two sessions in the *same* directory can never be told apart by path, so
+    # fall back to a short session id. This is the common case for parallel work.
+    seen = {}
+    for row in rows:
+        seen.setdefault(row["project"], []).append(row)
+    for label, group in seen.items():
+        if len(group) > 1:
+            for row in group:
+                row["project"] = f"{label}:{row['session_id'][:4]}"
+
+    rows.sort(key=lambda r: (r["rank"], r["age"]))
+    return rows
+
+
+def main():
+    rows = load()
+
+    if "--json" in sys.argv:
+        for row in rows:
+            row.pop("colour")
+            row.pop("symbol")
+            row["age"] = round(row["age"])
+        print(json.dumps(rows, indent=2))
+        return
+
+    if not rows:
+        print("no live sessions")
+        return
+
+    plain = "--plain" in sys.argv
+    colour = sys.stdout.isatty() and not plain
+    width = max(len(r["project"]) for r in rows)
+    titles = [truncate(r["title"], TITLE_MAX) for r in rows]
+    title_width = max(len(t) for t in titles)
+    # Reverse video, not a colour. A colour code collides the moment a row's
+    # own colour happens to share a hue — which is exactly what happened: the
+    # stalled-row colour and the first version of this used the identical
+    # escape code, so a 70% row sitting inside a "done" (bold yellow) row was
+    # visually indistinguishable from unflagged. Reverse video inverts
+    # whatever is already there, so it reads as a highlighted chip regardless
+    # of the surrounding row's colour, hue, or boldness.
+    AMBER = "\033[1;7m"
+
+    lead = "STATE" if plain else "  STATE"
+    print(
+        f"{lead:<12} {'TITLE':<{title_width}}  {'PROJECT':<{width}}  "
+        f"{'CTX':>4}  {'AGE':>4}  TOOL"
+    )
+    for r, title in zip(rows, titles):
+        if r["context_pct"] is None:
+            pct = "-"
+        elif r["context_warn"]:
+            # --plain has no colour to lean on, so the warning has to survive
+            # as text — a trailing "!" that greps and pastes cleanly, matching
+            # how the same problem was solved for the stalled-row label below.
+            pct = f"{r['context_pct']}%!" if plain else f"{r['context_pct']}%"
+        else:
+            pct = f"{r['context_pct']}%"
+
+        # An emoji occupies two character cells in most terminal fonts but one
+        # code point in Python's len(), so the header (no emoji) sits a column
+        # narrower than the rows (always exactly one emoji). That mismatch is
+        # constant, so PROJECT still lines up row to row — only the header
+        # label drifts slightly left of the columns beneath it.
+        if plain:
+            state = f"{r['state']}?" if r["stalled"] else r["state"]
+        else:
+            state = f"{r['symbol']} {r['state']}"
+
+        pct_field = f"{pct:>4}"
+        if colour and r["context_warn"]:
+            # Independent of the row's own colour — this channel answers "is
+            # it full", the row's colour answers "does it need me", and the
+            # two must stay legible independently of each other.
+            pct_field = f"{AMBER}{pct:>4}{RESET}"
+
+        line_no_pct = (
+            f"{state:<12} {title:<{title_width}}  {r['project']:<{width}}  "
+        )
+        tail = f"  {age(r['age']):>4}  {r['tool']}"
+
+        if colour:
+            body = f"{r['colour']}{line_no_pct}{RESET}{pct_field}{r['colour']}{tail}{RESET}"
+        else:
+            body = f"{line_no_pct}{pct_field}{tail}"
+        print(body)
+
+
+if __name__ == "__main__":
+    main()
